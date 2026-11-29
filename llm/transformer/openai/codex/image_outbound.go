@@ -12,6 +12,7 @@ import (
 	"github.com/looplj/axonhub/llm/auth"
 	"github.com/looplj/axonhub/llm/httpclient"
 	"github.com/looplj/axonhub/llm/oauth"
+	"github.com/looplj/axonhub/llm/pipeline"
 	"github.com/looplj/axonhub/llm/transformer"
 	"github.com/looplj/axonhub/llm/transformer/openai"
 	"github.com/looplj/axonhub/llm/transformer/shared"
@@ -25,7 +26,18 @@ type ImageParams struct {
 
 type imageOutbound struct {
 	transformer.Outbound
-	tokens oauth.TokenGetter
+	tokens   oauth.TokenGetter
+	official bool
+}
+
+// CustomizeExecutor wraps the channel executor so native codex image requests
+// that get rejected for missing entitlement (free ChatGPT accounts) fall back
+// to the consumer /backend-api/f/conversation picture_v2 flow.
+func (t *imageOutbound) CustomizeExecutor(executor pipeline.Executor) pipeline.Executor {
+	if !t.official {
+		return executor
+	}
+	return &webImageFallbackExecutor{inner: executor}
 }
 
 func (t *imageOutbound) AllowPassThroughBody(_ context.Context, req *llm.Request, _ *httpclient.Request) bool {
@@ -49,7 +61,7 @@ func NewImageOutboundTransformer(params ImageParams) (transformer.Outbound, erro
 	if err != nil {
 		return nil, err
 	}
-	return &imageOutbound{Outbound: out, tokens: params.TokenProvider}, nil
+	return &imageOutbound{Outbound: out, tokens: params.TokenProvider, official: isOfficialCodexBaseURL(baseURL)}, nil
 }
 
 func (t *imageOutbound) TransformRequest(ctx context.Context, req *llm.Request) (*httpclient.Request, error) {

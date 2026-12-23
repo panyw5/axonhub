@@ -44,6 +44,11 @@ func ModelsRequest(ctx context.Context, tokens oauth.TokenGetter, baseURL, clien
 	headers := make(http.Header)
 	headers.Set("Authorization", "Bearer "+creds.AccessToken)
 	headers.Set("Accept", "application/json")
+	userAgent := codexDefaultUserAgent
+	if clientVersion != "" {
+		userAgent = codexUserAgentPrefix + clientVersion
+	}
+	headers.Set("User-Agent", userAgent)
 	headers.Set("Version", clientVersion)
 	headers.Set("Originator", AxonHubOriginator)
 	headers.Set(BetaFeaturesHeader, fabricatedBetaFeatures)

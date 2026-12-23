@@ -40,6 +40,7 @@ func TestModelFetcher_CodexCatalog(t *testing.T) {
 				require.NotEmpty(t, req.URL.Query().Get("client_version"))
 				require.Equal(t, "Bearer synthetic-token", req.Header.Get("Authorization"))
 				require.Equal(t, req.URL.Query().Get("client_version"), req.Header.Get("Version"))
+				require.Equal(t, "codex_cli_rs/"+req.URL.Query().Get("client_version"), req.Header.Get("User-Agent"))
 				require.NotEmpty(t, req.Header.Get(codex.BetaFeaturesHeader))
 				return &http.Response{StatusCode: tt.status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(tt.body))}, nil
 			})})

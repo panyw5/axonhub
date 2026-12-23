@@ -24,6 +24,9 @@ func DefaultModels() []string {
 		"gpt-6-sol",
 		"gpt-6-luna",
 		"gpt-6.1-sol",
+		"gpt-6.2-astra",
+		"gpt-6.2-sol",
+		"gpt-6.3-astra",
 		AutoReviewModel,
 	}
 	return append(models, codexImageModels...)
@@ -39,7 +42,7 @@ const (
 	Scopes      = "openid profile email offline_access"
 
 	// DefaultClientVersion is the built-in version for requests without a resolved version.
-	DefaultClientVersion = "0.159.0"
+	DefaultClientVersion = "0.179.0"
 
 	codexDefaultVersion  = DefaultClientVersion
 	codexUserAgentPrefix = "codex_cli_rs/"

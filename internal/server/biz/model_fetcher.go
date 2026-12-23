@@ -645,6 +645,10 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 		var err error
 		req, err = f.prepareCodexModelsRequest(ctx, codexChannel, httpClient, catalogVersion.Version)
 		if err != nil {
+			slog.WarnContext(ctx, "failed to prepare Codex models request; falling back to default models",
+				slog.Int("channel_id", codexChannel.ID),
+				slog.Any("error", err),
+			)
 			return &FetchModelsResult{Models: f.getDefaultModelsByType(ctx, channel.TypeCodex), Fallback: true}, nil
 		}
 		parse = parseCodexModels
@@ -712,6 +716,7 @@ func (f *ModelFetcher) fetchModels(ctx context.Context, input FetchModelsInput, 
 	models, err := fetchModels(ctx, req, execute, parse)
 	if err != nil {
 		if codexChannel != nil {
+			logCodexModelFetchFallback(ctx, codexChannel.ID, req.URL, err)
 			return &FetchModelsResult{Models: f.getDefaultModelsByType(ctx, channel.TypeCodex), Fallback: true}, nil
 		}
 		if isCommandCodeChannelType(channelType) {
@@ -769,6 +774,19 @@ func (f *ModelFetcher) prepareCodexModelsRequest(ctx context.Context, ch *ent.Ch
 		params.OnRefreshed = f.channelService.onTokenRefreshed(ch)
 	}
 	return codex.ModelsRequest(ctx, codex.NewTokenProvider(params), ch.BaseURL, version)
+}
+
+func logCodexModelFetchFallback(ctx context.Context, channelID int, modelsURL string, err error) {
+	attrs := []any{
+		slog.Int("channel_id", channelID),
+		slog.String("url", modelsURL),
+		slog.Any("error", err),
+	}
+	var httpErr *httpclient.Error
+	if errors.As(err, &httpErr) {
+		attrs = append(attrs, slog.Int("status_code", httpErr.StatusCode))
+	}
+	slog.WarnContext(ctx, "Codex model catalog fetch failed; falling back to default models", attrs...)
 }
 
 func parseCodexModels(body []byte) ([]ModelIdentify, error) {

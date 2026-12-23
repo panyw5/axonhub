@@ -57,8 +57,10 @@ func TestRelayImageEndpointRouting(t *testing.T) {
 					require.Equal(t, "relay-key", req.Auth.APIKey)
 					require.Equal(t, format.String(), req.APIFormat)
 					require.NotContains(t, string(req.Body), "image_generation")
-					_, customized := out.(pipeline.ChannelCustomizedExecutor)
-					require.False(t, customized, "Images must use the ordinary HTTP executor")
+					if customizer, customized := out.(pipeline.ChannelCustomizedExecutor); customized {
+						require.Equal(t, channel.TypeCodex, typ, "only Codex Images may customize the executor")
+						require.Same(t, built.HTTPClient, customizer.CustomizeExecutor(built.HTTPClient), "relay Images must keep the ordinary HTTP executor")
+					}
 					if format == llm.APIFormatOpenAIImageGeneration || typ == channel.TypeCodex {
 						require.Equal(t, "gpt-image-2", gjson.GetBytes(req.Body, "model").String())
 					}

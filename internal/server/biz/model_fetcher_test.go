@@ -549,13 +549,13 @@ func TestPrepareModelsEndpoint(t *testing.T) {
 			name:        "CommandCode CLI root uses provider catalog",
 			channelType: channel.TypeCommandcode,
 			baseURL:     "https://api.commandcode.ai/",
-			expectedURL: "https://api.commandcode.ai/provider/v1/models",
+			expectedURL: "https://api.commandcode.ai/provider/v1/models?view=client",
 		},
 		{
 			name:        "CommandCode anthropic root uses provider catalog",
 			channelType: channel.TypeCommandcodeAnthropic,
 			baseURL:     "https://api.commandcode.ai",
-			expectedURL: "https://api.commandcode.ai/provider/v1/models",
+			expectedURL: "https://api.commandcode.ai/provider/v1/models?view=client",
 		},
 		{
 			name:        "CommandCode raw root keeps explicit models path",

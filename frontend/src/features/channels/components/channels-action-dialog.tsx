@@ -38,7 +38,6 @@ import {
   useSaveProxyPreset,
   useUserAgentPassThroughSettings,
 } from '@/features/system/data/system';
-import { usePermissions } from '@/hooks/usePermissions';
 import { isSuggestedModel } from '../../models/data/model-suggestions';
 import { ANTIGRAVITY_BASE_URLS, antigravityOAuthExchange, antigravityOAuthStart } from '../data/antigravity';
 import { filterChannelModelGroups, groupChannelModelEntries } from '../data/channel-model-aliases';

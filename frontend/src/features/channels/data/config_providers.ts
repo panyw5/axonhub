@@ -15,7 +15,6 @@ import {
   Mistral,
   Google,
   DeepSeek,
-  Mistral,
   Doubao,
   Moonshot,
   Zhipu,

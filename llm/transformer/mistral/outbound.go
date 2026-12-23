@@ -1,26 +1,24 @@
-// 职责: 将统一聊天请求和响应转换为 Mistral Vibe 本地推理使用的 Chat Completions 格式。
+// 职责: 把 OpenAI Chat Completions、Embeddings、Moderations、Audio Speech/Transcriptions 出站报文适配为 Mistral 接受的形状，并把 Mistral 响应、流式块与聚合结果还原为统一 OpenAI 模型。
 // 关联文件:
-//
-//	llm/transformer/openai/outbound.go
-//	internal/server/biz/channel_llm.go
-//
+//   llm/transformer/openai/outbound.go
+//   llm/transformer/mistral/request.go
+//   llm/transformer/mistral/response.go
+//   llm/transformer/mistral/audio.go
+//   internal/server/biz/channel_llm.go
 // 遵循的 Rules:
-//
-//	.agents/rules/go-general.md
-//
+//   .agents/rules/go-general.md
 // 注意事项:
-//
-//	推理历史使用 content 内的 thinking 块。请求透传会绕过消息转换。
+//   嵌入的 OpenAI 转换器使用 ReasoningFieldNone，避免聊天报文带上 reasoning_content。
+//   Chat Completions、Embeddings、Moderations 与 Audio Speech 禁用原始请求/响应直通（PassThrough），确保字段改写、base64 解码与 flagged 推导始终执行。
+//   AggregateStreamChunks 必须先归一化聊天思考块与 TTS audio_data，否则落库聚合会丢失正文、推理文本或音频字节数。
+
 package mistral
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"strings"
-
-	"github.com/samber/lo"
+	"net/http"
 
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/auth"
@@ -30,317 +28,231 @@ import (
 	"github.com/looplj/axonhub/llm/transformer/openai"
 )
 
-const (
-	DefaultBaseURL = "https://api.mistral.ai/v1"
-	defaultModel   = "mistral-vibe-cli-latest"
+var (
+	_ transformer.PassThroughBodyPolicy     = (*OutboundTransformer)(nil)
+	_ transformer.PassThroughResponsePolicy = (*OutboundTransformer)(nil)
 )
+
+type Config struct {
+	BaseURL              string
+	EndpointPath         string
+	APIKeyProvider       auth.APIKeyProvider
+	AllowVibeAttribution bool
+}
 
 type OutboundTransformer struct {
 	transformer.Outbound
+
+	allowVibeAttribution bool
 }
 
-func NewOutboundTransformer(baseURL, endpointPath string, keys auth.APIKeyProvider) (*OutboundTransformer, error) {
-	if baseURL == "" {
-		baseURL = DefaultBaseURL
-	}
-	base, err := openai.NewOutboundTransformerWithConfig(&openai.Config{
-		PlatformType:   openai.PlatformOpenAI,
+func NewOutboundTransformer(baseURL, apiKey string) (transformer.Outbound, error) {
+	return NewOutboundTransformerWithConfig(&Config{
 		BaseURL:        baseURL,
-		EndpointPath:   endpointPath,
-		APIKeyProvider: keys,
-		ReasoningField: openai.ReasoningFieldContent,
+		APIKeyProvider: auth.NewStaticKeyProvider(apiKey),
+	})
+}
+
+func NewOutboundTransformerWithConfig(config *Config) (transformer.Outbound, error) {
+	if config == nil {
+		return nil, fmt.Errorf("mistral transformer config is nil")
+	}
+	inner, err := openai.NewOutboundTransformerWithConfig(&openai.Config{
+		PlatformType:   openai.PlatformOpenAI,
+		BaseURL:        config.BaseURL,
+		EndpointPath:   config.EndpointPath,
+		APIKeyProvider: config.APIKeyProvider,
+		ReasoningField: openai.ReasoningFieldNone,
 	})
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("invalid Mistral transformer configuration: %w", err)
 	}
-	return &OutboundTransformer{Outbound: base}, nil
+	return &OutboundTransformer{
+		Outbound:             inner,
+		allowVibeAttribution: config.AllowVibeAttribution,
+	}, nil
 }
 
-func (*OutboundTransformer) AllowPassThroughBody(context.Context, *llm.Request, *httpclient.Request) bool {
-	return false
-}
-
-func (*OutboundTransformer) AllowPassThroughResponse(context.Context, *llm.Request, *httpclient.Request) bool {
-	return false
-}
-
-type chatRequest struct {
-	Model             string                 `json:"model"`
-	Messages          []chatMessage          `json:"messages"`
-	MaxTokens         *int64                 `json:"max_tokens,omitempty"`
-	Temperature       *float64               `json:"temperature,omitempty"`
-	TopP              *float64               `json:"top_p,omitempty"`
-	FrequencyPenalty  *float64               `json:"frequency_penalty,omitempty"`
-	PresencePenalty   *float64               `json:"presence_penalty,omitempty"`
-	Logprobs          *bool                  `json:"logprobs,omitempty"`
-	TopLogprobs       *int64                 `json:"top_logprobs,omitempty"`
-	RandomSeed        *int64                 `json:"random_seed,omitempty"`
-	Metadata          map[string]string      `json:"metadata,omitempty"`
-	ReasoningEffort   string                 `json:"reasoning_effort,omitempty"`
-	Stop              *openai.Stop           `json:"stop,omitempty"`
-	Stream            *bool                  `json:"stream,omitempty"`
-	ParallelToolCalls *bool                  `json:"parallel_tool_calls,omitempty"`
-	Tools             []openai.Tool          `json:"tools,omitempty"`
-	ToolChoice        *openai.ToolChoice     `json:"tool_choice,omitempty"`
-	ResponseFormat    *openai.ResponseFormat `json:"response_format,omitempty"`
-}
-
-type chatMessage struct {
-	Role       string            `json:"role"`
-	Content    any               `json:"content"`
-	Name       *string           `json:"name,omitempty"`
-	ToolCallID *string           `json:"tool_call_id,omitempty"`
-	ToolCalls  []requestToolCall `json:"tool_calls,omitempty"`
-}
-
-type requestToolCall struct {
-	ID       string              `json:"id,omitempty"`
-	Type     string              `json:"type"`
-	Function openai.FunctionCall `json:"function"`
-}
-
-type contentChunk struct {
-	Type     string           `json:"type"`
-	Text     *string          `json:"text,omitempty"`
-	ImageURL *openai.ImageURL `json:"image_url,omitempty"`
-	Thinking []contentChunk   `json:"thinking,omitempty"`
-}
-
-func (t *OutboundTransformer) TransformRequest(ctx context.Context, request *llm.Request) (*httpclient.Request, error) {
-	if request == nil || (request.RequestType != "" && request.RequestType != llm.RequestTypeChat) {
-		return nil, fmt.Errorf("%w: Mistral Vibe requires a chat request", transformer.ErrInvalidRequest)
+func requiresMistralRewrite(apiFormat string) bool {
+	switch apiFormat {
+	case string(llm.APIFormatOpenAIChatCompletion),
+		string(llm.APIFormatOpenAIEmbedding),
+		string(llm.APIFormatOpenAIModeration),
+		string(llm.APIFormatOpenAISpeech):
+		return true
+	default:
+		return false
 	}
-	out, err := t.Outbound.TransformRequest(ctx, request)
+}
+
+func (t *OutboundTransformer) AllowPassThroughBody(_ context.Context, _ *llm.Request, providerReq *httpclient.Request) bool {
+	return providerReq != nil && !requiresMistralRewrite(providerReq.APIFormat)
+}
+
+func (t *OutboundTransformer) AllowPassThroughResponse(_ context.Context, _ *llm.Request, providerReq *httpclient.Request) bool {
+	return providerReq != nil && !requiresMistralRewrite(providerReq.APIFormat)
+}
+
+func (t *OutboundTransformer) TransformRequest(ctx context.Context, llmReq *llm.Request) (*httpclient.Request, error) {
+	httpReq, err := t.Outbound.TransformRequest(ctx, llmReq)
 	if err != nil {
 		return nil, err
 	}
 
-	var source openai.Request
-	if err := json.Unmarshal(out.Body, &source); err != nil {
-		return nil, fmt.Errorf("decode chat request: %w", err)
-	}
-
-	wire := chatRequest{
-		Model: source.Model, MaxTokens: source.MaxTokens,
-		Temperature: source.Temperature, TopP: source.TopP,
-		FrequencyPenalty: source.FrequencyPenalty, PresencePenalty: source.PresencePenalty,
-		Logprobs: source.Logprobs, TopLogprobs: source.TopLogprobs, RandomSeed: source.Seed,
-		Metadata: source.Metadata, Stop: source.Stop, Stream: source.Stream,
-		ParallelToolCalls: source.ParallelToolCalls, Tools: source.Tools, ToolChoice: source.ToolChoice,
-		ResponseFormat: source.ResponseFormat,
-		Messages:       make([]chatMessage, 0, len(source.Messages)),
-	}
-	if wire.Temperature == nil {
-		wire.Temperature = lo.ToPtr(1.0)
-	}
-	if source.MaxCompletionTokens != nil {
-		wire.MaxTokens = source.MaxCompletionTokens
-	}
-	if len(wire.Tools) > 0 && wire.ParallelToolCalls == nil {
-		wire.ParallelToolCalls = lo.ToPtr(true)
-	}
-	if wire.ToolChoice != nil && wire.ToolChoice.ToolChoice != nil && *wire.ToolChoice.ToolChoice == "required" {
-		wire.ToolChoice = &openai.ToolChoice{ToolChoice: lo.ToPtr("any")}
-	}
-	// The CLI default route uses high reasoning. For other models, only send
-	// a reasoning setting when the caller requests one.
-	switch source.ReasoningEffort {
-	case "":
-		if source.Model == defaultModel {
-			wire.ReasoningEffort = "high"
+	switch httpReq.APIFormat {
+	case string(llm.APIFormatOpenAIChatCompletion):
+		if httpReq.Headers == nil {
+			httpReq.Headers = make(http.Header)
 		}
-	case "minimal", "low", "medium", "high", "xhigh", "max":
-		wire.ReasoningEffort = source.ReasoningEffort
-	case "off", "none":
-		// The default Vibe route advertises adjustable reasoning. Other
-		// models may reject the off value unless their catalogue says so.
-		if source.Model == defaultModel {
-			wire.ReasoningEffort = "none"
+		if llmReq != nil && llmReq.Stream != nil && *llmReq.Stream {
+			httpReq.Headers.Set("Accept", "text/event-stream")
+		} else {
+			httpReq.Headers.Set("Accept", "application/json")
 		}
-	}
-	for _, message := range source.Messages {
-		converted, err := convertMessage(message, wire.ReasoningEffort != "" && wire.ReasoningEffort != "none")
+		httpReq.Body, err = rewriteRequestBody(httpReq.Body, llmReq.Messages, rawChatRequestBody(llmReq))
 		if err != nil {
 			return nil, err
 		}
-		wire.Messages = append(wire.Messages, converted)
+	case string(llm.APIFormatOpenAIEmbedding):
+		httpReq, err = rewriteEmbeddingRequest(httpReq, llmReq)
+		if err != nil {
+			return nil, err
+		}
+	case string(llm.APIFormatOpenAIModeration):
+		httpReq, err = rewriteModerationRequest(httpReq, llmReq)
+		if err != nil {
+			return nil, err
+		}
+	case string(llm.APIFormatOpenAISpeech):
+		httpReq, err = rewriteSpeechRequest(httpReq, llmReq)
+		if err != nil {
+			return nil, err
+		}
 	}
-	out.Body, err = json.Marshal(wire)
-	if err != nil {
-		return nil, fmt.Errorf("encode Mistral chat request: %w", err)
+
+	if !t.allowVibeAttribution && httpReq != nil && len(httpReq.Body) > 0 {
+		httpReq.Body, err = stripVibeBillingAttribution(httpReq.Body)
+		if err != nil {
+			return nil, err
+		}
 	}
-	out.RequestType = string(llm.RequestTypeChat)
-	if lo.FromPtr(wire.Stream) {
-		out.Headers.Set("Accept", "text/event-stream")
-	}
-	return out, nil
+
+	return httpReq, nil
 }
 
-func convertMessage(message openai.Message, replayReasoning bool) (chatMessage, error) {
-	wire := chatMessage{Role: message.Role}
-	chunks := make([]contentChunk, 0, len(message.Content.MultipleContent)+1)
-	hasImage := false
-	if wire.Role == "developer" {
-		wire.Role = "system"
+func rawChatRequestBody(llmReq *llm.Request) []byte {
+	if llmReq == nil || llmReq.RawRequest == nil {
+		return nil
 	}
-	if wire.Role == "assistant" && replayReasoning && lo.FromPtr(message.ReasoningContent) != "" {
-		chunks = append(chunks, contentChunk{
-			Type: "thinking", Thinking: []contentChunk{{Type: "text", Text: message.ReasoningContent}},
+	if llmReq.APIFormat != "" && llmReq.APIFormat != llm.APIFormatOpenAIChatCompletion {
+		return nil
+	}
+	if llmReq.RawRequest.APIFormat != "" && llmReq.RawRequest.APIFormat != string(llm.APIFormatOpenAIChatCompletion) {
+		return nil
+	}
+	return llmReq.RawRequest.Body
+}
+
+func (t *OutboundTransformer) TransformResponse(ctx context.Context, httpResp *httpclient.Response) (*llm.Response, error) {
+	if httpResp == nil {
+		return t.Outbound.TransformResponse(ctx, httpResp)
+	}
+	if httpResp.StatusCode >= 400 {
+		return nil, t.TransformError(ctx, &httpclient.Error{
+			StatusCode: httpResp.StatusCode,
+			Body:       httpResp.Body,
 		})
 	}
-	if message.Content.Content != nil {
-		chunks = append(chunks, contentChunk{Type: "text", Text: message.Content.Content})
+
+	apiFormat := ""
+	if httpResp.Request != nil {
+		apiFormat = httpResp.Request.APIFormat
 	}
-	for _, part := range message.Content.MultipleContent {
-		switch part.Type {
-		case "text":
-			chunks = append(chunks, contentChunk{Type: "text", Text: part.Text})
-		case "image_url":
-			hasImage = true
-			image := part.ImageURL
-			if image != nil {
-				image = &openai.ImageURL{URL: image.URL}
-			}
-			chunks = append(chunks, contentChunk{Type: "image_url", ImageURL: image})
-		default:
-			return chatMessage{}, fmt.Errorf("%w: Mistral Vibe does not support %q message content", transformer.ErrInvalidRequest, part.Type)
+
+	switch apiFormat {
+	case "", string(llm.APIFormatOpenAIChatCompletion):
+		rewritten, err := rewriteResponseBody(httpResp.Body)
+		if err != nil {
+			return nil, err
 		}
-	}
-	if hasImage || (len(chunks) > 0 && chunks[0].Type == "thinking") {
-		wire.Content = chunks
-	} else {
-		text := strings.Join(lo.Map(chunks, func(chunk contentChunk, _ int) string {
-			return lo.FromPtr(chunk.Text)
-		}), "\n\n")
-		if text != "" || wire.Role != "assistant" {
-			wire.Content = text
+		cloned := *httpResp
+		cloned.Body = rewritten
+		resp, err := t.Outbound.TransformResponse(ctx, &cloned)
+		if err != nil {
+			return nil, err
 		}
-	}
-	switch wire.Role {
-	case "assistant":
-		wire.ToolCalls = lo.Map(message.ToolCalls, func(call openai.ToolCall, _ int) requestToolCall {
-			return requestToolCall{ID: call.ID, Type: "function", Function: call.Function}
-		})
-	case "tool":
-		wire.Name, wire.ToolCallID = message.Name, message.ToolCallID
-	case "system", "user":
+		markNonStreamToolCalls(resp)
+		return resp, nil
+	case string(llm.APIFormatOpenAIEmbedding):
+		return t.transformEmbeddingResponse(ctx, httpResp)
+	case string(llm.APIFormatOpenAIModeration):
+		return t.transformModerationResponse(ctx, httpResp)
+	case string(llm.APIFormatOpenAISpeech):
+		return t.transformSpeechResponse(ctx, httpResp)
 	default:
-		return chatMessage{}, fmt.Errorf("%w: unsupported Mistral chat role %q", transformer.ErrInvalidRequest, wire.Role)
+		return t.Outbound.TransformResponse(ctx, httpResp)
 	}
-	return wire, nil
-}
-
-func (t *OutboundTransformer) TransformResponse(ctx context.Context, response *httpclient.Response) (*llm.Response, error) {
-	if response == nil || response.StatusCode >= 400 || len(response.Body) == 0 {
-		return t.Outbound.TransformResponse(ctx, response)
-	}
-	normalized := *response
-	var err error
-	normalized.Body, err = normalizeResponse(response.Body)
-	if err != nil {
-		return nil, err
-	}
-	return t.Outbound.TransformResponse(ctx, &normalized)
 }
 
 func (t *OutboundTransformer) TransformStream(ctx context.Context, req *httpclient.Request, stream streams.Stream[*httpclient.StreamEvent]) (streams.Stream[*llm.Response], error) {
-	return t.Outbound.TransformStream(ctx, req, streams.MapErr(stream, normalizeEvent))
-}
-
-func (t *OutboundTransformer) AggregateStreamChunks(ctx context.Context, _ *httpclient.Request, chunks []*httpclient.StreamEvent) ([]byte, llm.ResponseMeta, error) {
-	return openai.AggregateStreamChunks(ctx, chunks, func(ctx context.Context, event *httpclient.StreamEvent) (*openai.Response, error) {
-		normalized, err := normalizeEvent(event)
-		if err != nil {
-			return nil, err
+	if req != nil && req.APIFormat != "" {
+		switch req.APIFormat {
+		case string(llm.APIFormatOpenAIChatCompletion):
+			// handled below
+		case string(llm.APIFormatOpenAISpeech):
+			return t.transformSpeechStream(ctx, req, stream)
+		default:
+			return t.Outbound.TransformStream(ctx, req, stream)
 		}
-		return openai.DefaultTransformChunk(ctx, normalized)
+	}
+	filtered := streams.Filter(stream, func(event *httpclient.StreamEvent) bool {
+		return event != nil
 	})
+	rewritten := streams.Map(filtered, func(event *httpclient.StreamEvent) *httpclient.StreamEvent {
+		if event == nil || bytes.HasPrefix(event.Data, []byte("[DONE]")) {
+			return event
+		}
+		if normalized, ok := normalizeMistralStreamErrorEvent(event); ok {
+			return normalized
+		}
+		body, err := rewriteResponseBody(event.Data)
+		if err != nil {
+			return event
+		}
+		cloned := *event
+		cloned.Data = body
+		return &cloned
+	})
+	return t.Outbound.TransformStream(ctx, req, rewritten)
 }
 
-func normalizeEvent(event *httpclient.StreamEvent) (*httpclient.StreamEvent, error) {
-	if bytes.HasPrefix(event.Data, []byte("[DONE]")) || event.Type == "error" {
-		return event, nil
+func (t *OutboundTransformer) AggregateStreamChunks(
+	ctx context.Context,
+	req *httpclient.Request,
+	chunks []*httpclient.StreamEvent,
+) ([]byte, llm.ResponseMeta, error) {
+	if req != nil && req.APIFormat != "" {
+		switch req.APIFormat {
+		case string(llm.APIFormatOpenAIChatCompletion):
+			// handled below
+		case string(llm.APIFormatOpenAISpeech):
+			return t.aggregateSpeechStreamChunks(ctx, req, chunks)
+		default:
+			return t.Outbound.AggregateStreamChunks(ctx, req, chunks)
+		}
 	}
-	normalized := *event
-	var err error
-	normalized.Data, err = normalizeResponse(event.Data)
-	return &normalized, err
+	return openai.AggregateStreamChunks(ctx, chunks, mistralChunkTransform)
 }
 
-func normalizeResponse(body []byte) ([]byte, error) {
-	var response map[string]json.RawMessage
-	if err := json.Unmarshal(body, &response); err != nil {
-		return nil, fmt.Errorf("decode Mistral chat response: %w", err)
+func mistralChunkTransform(ctx context.Context, chunk *httpclient.StreamEvent) (*openai.Response, error) {
+	if chunk == nil || bytes.HasPrefix(chunk.Data, []byte("[DONE]")) {
+		return openai.DefaultTransformChunk(ctx, chunk)
 	}
-	var choices []map[string]json.RawMessage
-	if raw := response["choices"]; len(raw) > 0 {
-		if err := json.Unmarshal(raw, &choices); err != nil {
-			return nil, fmt.Errorf("decode Mistral chat choices: %w", err)
-		}
-	}
-	changed := false
-	for _, choice := range choices {
-		for _, field := range []string{"message", "delta"} {
-			raw := choice[field]
-			if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
-				continue
-			}
-			message, err := normalizeMessage(raw)
-			if err != nil {
-				return nil, err
-			}
-			if message != nil {
-				choice[field] = message
-				changed = true
-			}
-		}
-	}
-	if !changed {
-		return body, nil
-	}
-	encodedChoices, err := json.Marshal(choices)
+	rewritten, err := rewriteResponseBody(chunk.Data)
 	if err != nil {
-		return nil, err
+		return openai.DefaultTransformChunk(ctx, chunk)
 	}
-	response["choices"] = encodedChoices
-	return json.Marshal(response)
-}
-
-func normalizeMessage(raw json.RawMessage) (json.RawMessage, error) {
-	var message map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &message); err != nil {
-		return nil, fmt.Errorf("decode Mistral chat message: %w", err)
-	}
-	content := bytes.TrimSpace(message["content"])
-	if !bytes.HasPrefix(content, []byte("[")) {
-		return nil, nil
-	}
-
-	var chunks []contentChunk
-	if err := json.Unmarshal(content, &chunks); err != nil {
-		return nil, fmt.Errorf("decode Mistral chat content: %w", err)
-	}
-
-	var text, reasoning strings.Builder
-	for _, chunk := range chunks {
-		switch chunk.Type {
-		case "text":
-			text.WriteString(lo.FromPtr(chunk.Text))
-		case "thinking":
-			for _, part := range chunk.Thinking {
-				if part.Type == "text" {
-					reasoning.WriteString(lo.FromPtr(part.Text))
-				}
-			}
-		}
-	}
-	if text.Len() > 0 {
-		message["content"], _ = json.Marshal(text.String())
-	} else {
-		delete(message, "content")
-	}
-	if reasoning.Len() > 0 {
-		message["reasoning_content"], _ = json.Marshal(reasoning.String())
-	}
-	return json.Marshal(message)
+	cloned := *chunk
+	cloned.Data = rewritten
+	return openai.DefaultTransformChunk(ctx, &cloned)
 }

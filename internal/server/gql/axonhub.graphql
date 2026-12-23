@@ -60,14 +60,20 @@ type ReasoningEffortMapping {
 type TransformOptions {
   forceArrayInstructions: Boolean!
   forceArrayInputs: Boolean!
+  forceArrayStop: Boolean!
   replaceDeveloperRoleWithSystem: Boolean!
   reasoningEffortMapping: [ReasoningEffortMapping!]
+  maxImages: Int
+  imagePruneBatchSize: Int
 }
 
 type SyncChannelModelsPayload {
   channelID: ID!
   supportedModels: [String!]!
   manualModels: [String!]!
+  fallback: Boolean!
+  codexCatalogVersion: CodexCatalogVersion
+  codexCatalogSkippedReason: String
 }
 
 input ReasoningEffortMappingInput {
@@ -78,8 +84,11 @@ input ReasoningEffortMappingInput {
 input TransformOptionsInput {
   forceArrayInstructions: Boolean
   forceArrayInputs: Boolean
+  forceArrayStop: Boolean
   replaceDeveloperRoleWithSystem: Boolean
   reasoningEffortMapping: [ReasoningEffortMappingInput!]
+  maxImages: Int
+  imagePruneBatchSize: Int
 }
 
 enum ProxyType {
@@ -101,6 +110,7 @@ type ChannelEndpoint {
   path: String
   baseURL: String
   transport: String
+  handshakeTimeoutMs: Int
 }
 
 input ChannelEndpointInput {
@@ -108,6 +118,7 @@ input ChannelEndpointInput {
   path: String
   baseURL: String
   transport: String
+  handshakeTimeoutMs: Int
 }
 
 input SaveChannelEndpointsInput {
@@ -193,7 +204,26 @@ input ChannelProviderQuotaSettingsInput {
   ollama: OllamaQuotaSettingsInput
 }
 
+type ChannelRealtimeConfig {
+  enabled: Boolean!
+  protocol: String!
+  baseURL: String!
+  path: String!
+  handshakeTimeoutMs: Int
+  clientEventsPerSecond: Int
+}
+
+input ChannelRealtimeConfigInput {
+  enabled: Boolean!
+  protocol: String!
+  baseURL: String!
+  path: String!
+  handshakeTimeoutMs: Int
+  clientEventsPerSecond: Int
+}
+
 type ChannelSettings {
+  realtime: ChannelRealtimeConfig
   extraModelPrefix: String
   modelMappings: [ModelMapping!]
   autoTrimedModelPrefixes: [String!]
@@ -206,6 +236,8 @@ type ChannelSettings {
   bodyOverrideOperations: [OverrideOperation!]! @goField(forceResolver: true)
   passThroughUserAgent: Boolean
   passThroughBody: Boolean
+  syncModelPrices: Boolean
+  preferResponsesWebSocket: Boolean
   rateLimit: ChannelRateLimit
   retryableStatusCodes: [Int!]
   retryableErrorPatterns: [RetryableErrorPattern!]
@@ -282,16 +314,34 @@ input APIKeyAutoDisableRuleInput {
   disableUntilTimezone: String
 }
 
+type ChannelScheduledDisable {
+  disableCron: String!
+  disableTimezone: String
+  reenableMode: String
+  reenableCron: String
+  reenableTimezone: String
+}
+
+input ChannelScheduledDisableInput {
+  disableCron: String!
+  disableTimezone: String
+  reenableMode: String
+  reenableCron: String
+  reenableTimezone: String
+}
+
 type ChannelPolicies {
   stream: CapabilityPolicy
   apiKeyAutoDisableMode: APIKeyAutoDisableMode
   apiKeyAutoDisableRules: [APIKeyAutoDisableRule!]
+  scheduledDisable: ChannelScheduledDisable
 }
 
 input ChannelPoliciesInput {
   stream: CapabilityPolicy
   apiKeyAutoDisableMode: APIKeyAutoDisableMode
   apiKeyAutoDisableRules: [APIKeyAutoDisableRuleInput!]
+  scheduledDisable: ChannelScheduledDisableInput
 }
 
 input ModelMappingInput {
@@ -300,6 +350,7 @@ input ModelMappingInput {
 }
 
 input ChannelSettingsInput {
+  realtime: ChannelRealtimeConfigInput
   extraModelPrefix: String
   modelMappings: [ModelMappingInput!]
   autoTrimedModelPrefixes: [String!]
@@ -312,6 +363,8 @@ input ChannelSettingsInput {
   bodyOverrideOperations: [OverrideOperationInput!]
   passThroughUserAgent: Boolean
   passThroughBody: Boolean
+  syncModelPrices: Boolean
+  preferResponsesWebSocket: Boolean
   rateLimit: ChannelRateLimitInput
   retryableStatusCodes: [Int!]
   retryableErrorPatterns: [RetryableErrorPatternInput!]
@@ -329,6 +382,7 @@ input ChannelSettingsInput {
 # values; nested objects replace the stored value as a whole. Use this
 # instead of updateChannel's settings input when only some settings change.
 input UpdateChannelSettingsInput {
+  realtime: ChannelRealtimeConfigInput
   extraModelPrefix: String
   modelMappings: [ModelMappingInput!]
   autoTrimedModelPrefixes: [String!]
@@ -341,6 +395,8 @@ input UpdateChannelSettingsInput {
   bodyOverrideOperations: [OverrideOperationInput!]
   passThroughUserAgent: Boolean
   passThroughBody: Boolean
+  syncModelPrices: Boolean
+  preferResponsesWebSocket: Boolean
   rateLimit: ChannelRateLimitInput
   retryableStatusCodes: [Int!]
   retryableErrorPatterns: [RetryableErrorPatternInput!]
@@ -368,9 +424,11 @@ type ChannelRateLimit {
 }
 
 type ChannelCredentials {
+  isOAuth: Boolean!
   apiKey: String
   apiKeys: [String!]
   vertexApiKeys: [VertexAPIKey!]
+  vertexServiceAccounts: [GCPCredential!]
   gcp: GCPCredential
   oauth: OAuthCredentials
 }
@@ -381,6 +439,11 @@ type DisabledAPIKey {
   errorCode: Int!
   reason: String
   expiresAt: Time
+  """
+  True when a proactive provider quota observation owns this disable, which
+  means a later quota check may clear it once the key reports recovery.
+  """
+  quotaDisabled: Boolean!
 }
 
 type OAuthCredentials {
@@ -399,6 +462,7 @@ type VertexAPIKey {
 }
 
 type GCPCredential {
+  credentialRef: String!
   region: String!
   projectID: String!
   jsonData: String!
@@ -408,6 +472,7 @@ input ChannelCredentialsInput {
   apiKey: String
   apiKeys: [String!]
   vertexApiKeys: [VertexAPIKeyInput!]
+  vertexServiceAccounts: [GCPCredentialInput!]
   gcp: GCPCredentialInput
   oauth: OAuthCredentialsInput
   managementApiKey: String
@@ -706,6 +771,7 @@ type APIKeyProfileQuotaUsage {
 }
 
 input FetchModelsInput {
+  proxy: ProxyConfigInput
   channelType: String!
   baseURL: String!
   apiKey: String
@@ -717,10 +783,26 @@ input FetchModelsInput {
 type FetchModelsPayload {
   models: [ModelIdentify!]!
   error: String
+  fallback: Boolean!
+  fallbackReason: ModelCatalogFallbackReason
+  codexCatalogVersion: CodexCatalogVersion
+  codexCatalogSkippedReason: String
+}
+
+enum ModelCatalogFallbackReason {
+  NO_CREDENTIALS
+  AUTHORIZATION
+  UNAVAILABLE
+}
+
+type CodexCatalogVersion {
+  version: String!
+  source: String!
 }
 
 type ModelIdentify {
   id: String!
+  pricing: ModelPrice
 }
 
 type ModelIdentityWithStatus {
@@ -1163,6 +1245,43 @@ input QueryChannelInput {
   model: String
 }
 
+input QueryRequestInput {
+  """
+  Returns the elements in the list that come after the specified cursor.
+  """
+  after: Cursor
+
+  """
+  Returns the first _n_ elements from the list.
+  """
+  first: Int
+
+  """
+  Returns the elements in the list that come before the specified cursor.
+  """
+  before: Cursor
+
+  """
+  Returns the last _n_ elements from the list.
+  """
+  last: Int
+
+  """
+  Ordering options for Requests returned from the connection.
+  """
+  orderBy: RequestOrder
+
+  """
+  Filtering options for Requests returned from the connection.
+  """
+  where: RequestWhereInput
+
+  """
+  Filter requests by whether they have retries (more than one execution attempt).
+  """
+  hasRetries: Boolean
+}
+
 input CountChannelsByTypeInput {
   """
   Filtering options for Channels returned from the connection.
@@ -1179,6 +1298,11 @@ extend type Query {
   hasTag: String
   """
   queryChannels(input: QueryChannelInput!): ChannelConnection!
+
+  """
+  Query requests with extra options such as retry filtering.
+  """
+  queryRequests(input: QueryRequestInput!): RequestConnection!
 
   """
   Returns quota usage for profiles that have quota enabled for an API key.

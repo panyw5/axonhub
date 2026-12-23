@@ -32,6 +32,7 @@ var SupportedAPIFormats = map[string]struct{}{
 	llm.APIFormatOpenAIDecisions.String():         {},
 	llm.APIFormatAnthropicMessage.String():        {},
 	llm.APIFormatGeminiContents.String():          {},
+	llm.APIFormatGeminiInteractions.String():      {},
 	llm.APIFormatGeminiEmbedding.String():         {},
 	llm.APIFormatJinaRerank.String():              {},
 	llm.APIFormatJinaEmbedding.String():           {},
@@ -49,6 +50,12 @@ func ValidateEndpoints(endpoints []objects.ChannelEndpoint, baseURL ...string) e
 	}
 	seen := make(map[string]bool, len(endpoints))
 	for i, ep := range endpoints {
+		if objects.IsRealtimeAPIFormat(ep.APIFormat) {
+			return objects.RealtimeEndpointInputError()
+		}
+		if ep.HandshakeTimeoutMs != nil && (*ep.HandshakeTimeoutMs < 1000 || *ep.HandshakeTimeoutMs > 60000) {
+			return fmt.Errorf("endpoint[%d]: handshake timeout must be between 1000 and 60000 ms", i)
+		}
 		if ep.Transport != "" && ep.Transport != objects.ChannelEndpointTransportHTTP && ep.Transport != objects.ChannelEndpointTransportWebSocket {
 			return fmt.Errorf("endpoint[%d]: unsupported transport %q", i, ep.Transport)
 		}
@@ -96,7 +103,7 @@ func supportsWebSocketTransport(apiFormat string) bool {
 // user-configured endpoints. A manually disabled entry for a model that still
 // exists may keep its protocol choices while inactive.
 func ValidateModelProtocols(settings *objects.ChannelSettings, channelType channel.Type, endpoints []objects.ChannelEndpoint) error {
-	source := &ent.Channel{Type: channelType, Endpoints: endpoints}
+	source := &ent.Channel{Type: channelType, Endpoints: endpoints, Settings: settings}
 	return validateModelProtocols(normalizeModelProtocols(settings, source), source)
 }
 
@@ -106,7 +113,12 @@ func validateModelProtocols(settings *objects.ChannelSettings, source *ent.Chann
 	}
 
 	available := make(map[string]struct{})
-	for _, ep := range (&Channel{Channel: source}).ResolveEndpoints() {
+	if settings.Realtime != nil && settings.Realtime.Protocol != "" {
+		// An explicit channel protocol may remain selected for a model while
+		// the channel's realtime capability is temporarily disabled.
+		available[settings.Realtime.Protocol] = struct{}{}
+	}
+	for _, ep := range (&Channel{Channel: source}).resolveOrdinaryEndpoints() {
 		available[ep.APIFormat] = struct{}{}
 	}
 
@@ -217,6 +229,14 @@ var openAIChatOnlyDefaultEndpoints = []objects.ChannelEndpoint{
 	{APIFormat: llm.APIFormatOpenAIChatCompletion.String()},
 }
 
+var mistralStudioDefaultEndpoints = []objects.ChannelEndpoint{
+	{APIFormat: llm.APIFormatOpenAIChatCompletion.String()},
+	{APIFormat: llm.APIFormatOpenAIResponse.String()},
+	{APIFormat: llm.APIFormatOpenAIEmbedding.String()},
+	{APIFormat: llm.APIFormatOpenAIModeration.String()},
+	{APIFormat: llm.APIFormatOpenAISpeech.String()},
+}
+
 var minimaxDefaultEndpoints = []objects.ChannelEndpoint{
 	{APIFormat: llm.APIFormatOpenAIChatCompletion.String()},
 	{APIFormat: llm.APIFormatOpenAIImageGeneration.String()},
@@ -244,6 +264,8 @@ var defaultEndpointsForChannelType = map[channel.Type][]objects.ChannelEndpoint{
 	channel.TypeQiniu:           {{APIFormat: llm.APIFormatOpenAIChatCompletion.String()}},
 	channel.TypeQiniuAnthropic:  {{APIFormat: llm.APIFormatAnthropicMessage.String()}},
 	channel.TypeCline:           openAIChatOnlyDefaultEndpoints,
+	channel.TypeMistralStudio:   mistralStudioDefaultEndpoints,
+	channel.TypeMistralVibe:     openAIChatOnlyDefaultEndpoints,
 	channel.TypeCodex: {
 		{APIFormat: llm.APIFormatOpenAIResponse.String()},
 		{APIFormat: llm.APIFormatOpenAIResponseWebSocket.String()},
@@ -273,7 +295,6 @@ var defaultEndpointsForChannelType = map[channel.Type][]objects.ChannelEndpoint{
 		{APIFormat: llm.APIFormatGeminiContents.String()},
 		{APIFormat: llm.APIFormatGeminiEmbedding.String()},
 	},
-	channel.TypeMistralVibe:       {{APIFormat: llm.APIFormatOpenAIChatCompletion.String()}},
 	channel.TypeDeepseek:          {{APIFormat: llm.APIFormatOpenAIChatCompletion.String()}, {APIFormat: llm.APIFormatOpenAICompletion.String()}},
 	channel.TypeDeepseekAnthropic: {{APIFormat: llm.APIFormatAnthropicMessage.String()}},
 	channel.TypeDeepinfra:         openAICompatibleDefaultEndpoints,
@@ -372,7 +393,7 @@ func validateEndpointsForChannelType(channelType channel.Type, endpoints []objec
 
 	for _, endpoint := range endpoints {
 		if endpoint.APIFormat == llm.APIFormatTypeSafeSystemOne.String() && !supportsSystemOneEndpoint(channelType) {
-			return fmt.Errorf("api_format %q is only supported by TypeSafe, OpenAI and Cloudflare channel types", endpoint.APIFormat)
+			return fmt.Errorf("api_format %q is only supported by TypeSafe and channel types with built-in OpenAI endpoints, except Codex and GitHub Copilot", endpoint.APIFormat)
 		}
 	}
 
@@ -390,16 +411,24 @@ func validateEndpointsForChannelType(channelType channel.Type, endpoints []objec
 }
 
 // supportsSystemOneEndpoint reports whether a channel type may serve the
-// typesafe/systemone api format. OpenAI accepts it as a manually configured
-// endpoint, and Cloudflare Workers AI hosts System One decision models alongside
-// its OpenAI-compatible surface.
+// typesafe/systemone api format. Channels with built-in OpenAI endpoints may
+// opt in through a manually configured endpoint, except channels whose outbound
+// requires a different authentication flow such as Codex and GitHub Copilot.
 func supportsSystemOneEndpoint(channelType channel.Type) bool {
-	switch channelType {
-	case channel.TypeTypesafe, channel.TypeOpenai, channel.TypeCloudflare:
+	if channelType == channel.TypeTypesafe {
 		return true
-	default:
+	}
+	if channelType == channel.TypeCodex || channelType == channel.TypeGithubCopilot {
 		return false
 	}
+
+	for _, endpoint := range DefaultEndpointsForChannelType(channelType) {
+		if strings.HasPrefix(endpoint.APIFormat, "openai/") {
+			return true
+		}
+	}
+
+	return false
 }
 
 func DefaultEndpointsForChannelType(t channel.Type) []objects.ChannelEndpoint {
@@ -460,16 +489,30 @@ func mergeEndpoints(defaultEndpoints, userEndpoints []objects.ChannelEndpoint) [
 	return merged
 }
 
-// ResolveEndpoints returns the runtime-effective endpoints used for API format
-// selection. Built-in default endpoints define the channel's capability
-// surface, and user-configured endpoints override matching api_format entries
-// or append additional ones.
+// ResolveEndpoints returns the active endpoint surface. Ordinary endpoints are
+// retained in storage so switching away from Realtime restores them.
 func (c *Channel) ResolveEndpoints() []objects.ChannelEndpoint {
+	if c.RealtimeOnly() {
+		if endpoint := c.RealtimeEndpoint(); endpoint != nil {
+			return []objects.ChannelEndpoint{*endpoint}
+		}
+		return nil
+	}
+	return c.resolveOrdinaryEndpoints()
+}
+
+func (c *Channel) resolveOrdinaryEndpoints() []objects.ChannelEndpoint {
 	if c.Channel == nil {
 		return nil
 	}
-
-	return mergeEndpoints(c.DefaultEndpoints(), NormalizeEndpoints(c.Endpoints, c.BaseURL))
+	userEndpoints := NormalizeEndpoints(c.Endpoints, c.BaseURL)
+	ordinary := userEndpoints[:0]
+	for _, ep := range userEndpoints {
+		if !objects.IsRealtimeAPIFormat(ep.APIFormat) {
+			ordinary = append(ordinary, ep)
+		}
+	}
+	return mergeEndpoints(c.DefaultEndpoints(), ordinary)
 }
 
 // ForcedAPIFormats returns the api formats force-specified for the given request

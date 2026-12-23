@@ -81,6 +81,67 @@ func TestOutboundTransformer_TransformResponse_CanceledFinishReason(t *testing.T
 	require.Equal(t, "cancelled", *result.Choices[0].FinishReason)
 }
 
+func TestOutboundTransformer_TransformResponse_IncompleteFinishReason(t *testing.T) {
+	tests := []struct {
+		name     string
+		details  string
+		expected string
+	}{
+		{name: "content_filter reason", details: `,"incomplete_details":{"reason":"content_filter"}`, expected: "content_filter"},
+		{name: "max_output_tokens reason", details: `,"incomplete_details":{"reason":"max_output_tokens"}`, expected: "length"},
+		{name: "no details", details: ``, expected: "length"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transformer, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
+			require.NoError(t, err)
+
+			result, err := transformer.TransformResponse(context.Background(), &httpclient.Response{
+				StatusCode: http.StatusOK,
+				Body:       []byte(`{"id":"resp_incomplete","object":"response","created_at":1700000000,"status":"incomplete","model":"gpt-5","output":[]` + tt.details + `}`),
+			})
+			require.NoError(t, err)
+			require.Len(t, result.Choices, 1)
+			require.NotNil(t, result.Choices[0].FinishReason)
+			require.Equal(t, tt.expected, *result.Choices[0].FinishReason)
+		})
+	}
+}
+
+func TestOutboundTransformer_TransformResponse_AbnormalStatusWithToolCall(t *testing.T) {
+	const toolItem = `{"type":"function_call","id":"fc_1","call_id":"call_1","name":"get_weather","arguments":"{\"city\":"}`
+
+	tests := []struct {
+		name     string
+		status   string
+		details  string
+		expected string
+	}{
+		{name: "incomplete", status: "incomplete", details: `,"incomplete_details":{"reason":"max_output_tokens"}`, expected: "length"},
+		{name: "content_filter", status: "incomplete", details: `,"incomplete_details":{"reason":"content_filter"}`, expected: "content_filter"},
+		{name: "failed", status: "failed", expected: "error"},
+		{name: "canceled", status: "canceled", expected: "cancelled"},
+		{name: "completed", status: "completed", expected: "tool_calls"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transformer, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
+			require.NoError(t, err)
+
+			result, err := transformer.TransformResponse(context.Background(), &httpclient.Response{
+				StatusCode: http.StatusOK,
+				Body:       []byte(`{"id":"resp_x","object":"response","created_at":1700000000,"status":"` + tt.status + `","model":"gpt-5","output":[` + toolItem + `]` + tt.details + `}`),
+			})
+			require.NoError(t, err)
+			require.Len(t, result.Choices, 1)
+			require.NotNil(t, result.Choices[0].FinishReason)
+			require.Equal(t, tt.expected, *result.Choices[0].FinishReason)
+		})
+	}
+}
+
 func TestOutboundTransformer_buildFullRequestURL(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -459,6 +520,108 @@ func TestOutboundTransformer_TransformRequest_ReplaysProviderRawInputItems(t *te
 	message, ok := input[1].(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, "message", message["type"])
+}
+
+// The json_object reminder is prepended after the raw-only items are merged
+// back into the structured input. A fragment kept at original index 1 must
+// land after the structured item from original index 0 and before the one
+// from index 2, with the reminder first — the pre-fix merge shifted the
+// structured cursor by one and placed the fragment before its prompt.
+func TestOutboundTransformer_TransformRequest_JSONObjectReminderKeepsRawInputOrder(t *testing.T) {
+	inbound := NewInboundTransformer()
+	inboundReq := &httpclient.Request{
+		Body: []byte(`{
+			"model": "gpt-4o",
+			"input": [
+				{
+					"type": "message",
+					"role": "user",
+					"content": [{"type":"input_text","text":"What images can you generate?"}]
+				},
+				{
+					"type": "tool_search_call",
+					"call_id": "call_search",
+					"status": "completed",
+					"arguments": {"query":"image generation","limit":10}
+				},
+				{
+					"type": "message",
+					"role": "assistant",
+					"content": [{"type":"output_text","text":"Here is the JSON: {\"tool\":\"image_gen\"}"}]
+				},
+				{
+					"type": "message",
+					"role": "user",
+					"content": [{"type":"input_text","text":"Use the image tool to generate a cat."}]
+				}
+			],
+			"text": {"format": {"type": "json_object"}}
+		}`),
+	}
+
+	llmReq, err := inbound.TransformRequest(context.Background(), inboundReq)
+	require.NoError(t, err)
+
+	outbound, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
+	require.NoError(t, err)
+
+	httpReq, err := outbound.TransformRequest(context.Background(), llmReq)
+	require.NoError(t, err)
+
+	var payload map[string]any
+	err = json.Unmarshal(httpReq.Body, &payload)
+	require.NoError(t, err)
+
+	input, ok := payload["input"].([]any)
+	require.True(t, ok)
+	require.Len(t, input, 5)
+
+	// The reminder is the first item on every turn (WebSocket prefix stability).
+	reminder, ok := input[0].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "message", reminder["type"])
+	require.Equal(t, "developer", reminder["role"])
+
+	// The question that prompted the search stays before the completed call.
+	question, ok := input[1].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "user", question["role"])
+	require.Contains(t, inputTextOf(t, question), "What images can you generate?")
+
+	// The raw fragment at original index 1 lands after the structured item
+	// from original index 0 and before the one from index 2.
+	rawItem, ok := input[2].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "tool_search_call", rawItem["type"])
+
+	assistant, ok := input[3].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "assistant", assistant["role"])
+
+	lastUser, ok := input[4].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "user", lastUser["role"])
+	require.Contains(t, inputTextOf(t, lastUser), "Use the image tool to generate a cat.")
+}
+
+// inputTextOf concatenates the text of every content part of a message item
+// decoded as map[string]any.
+func inputTextOf(t *testing.T, message map[string]any) string {
+	t.Helper()
+
+	content, ok := message["content"].([]any)
+	require.True(t, ok)
+
+	var parts []string
+	for _, partValue := range content {
+		part, ok := partValue.(map[string]any)
+		require.True(t, ok)
+		if text, ok := part["text"].(string); ok {
+			parts = append(parts, text)
+		}
+	}
+
+	return strings.Join(parts, "\n")
 }
 
 func TestOutboundTransformer_TransformRequest_DoesNotReplayRawToolWhenToolsChanged(t *testing.T) {
@@ -1301,6 +1464,62 @@ func TestOutboundTransformer_TransformRequest(t *testing.T) {
 	}
 }
 
+// TestOutboundTransformer_TransformRequest_JSONObjectKeywordAfterInstructions
+// pins issue #3004: the system message moves to instructions, so a Chat
+// Completions request whose only "json" mention lives there must still reach
+// the upstream with the keyword somewhere in input.
+func TestOutboundTransformer_TransformRequest_JSONObjectKeywordAfterInstructions(t *testing.T) {
+	transformer, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
+	require.NoError(t, err)
+
+	buildRequest := func(userContent string) *llm.Request {
+		return &llm.Request{
+			Model:          "gpt-5.4",
+			ResponseFormat: &llm.ResponseFormat{Type: "json_object"},
+			Messages: []llm.Message{
+				{
+					Role:    "system",
+					Content: llm.MessageContent{Content: lo.ToPtr("Return a json object describing the person.")},
+				},
+				{
+					Role:    "user",
+					Content: llm.MessageContent{Content: lo.ToPtr(userContent)},
+				},
+			},
+		}
+	}
+
+	t.Run("keyword only in the system message", func(t *testing.T) {
+		result, err := transformer.TransformRequest(context.Background(), buildRequest("Ada Lovelace, 36"))
+		require.NoError(t, err)
+
+		var payload Request
+
+		require.NoError(t, json.Unmarshal(result.Body, &payload))
+		require.Equal(t, "Return a json object describing the person.", payload.Instructions)
+
+		inputJSON, err := json.Marshal(payload.Input)
+		require.NoError(t, err)
+		require.Contains(t, strings.ToLower(string(inputJSON)), "json")
+		require.NotContains(t, string(inputJSON), "Return a json object describing the person.")
+
+		require.Len(t, payload.Input.Items, 2)
+		require.Equal(t, "developer", payload.Input.Items[0].Role)
+		require.Equal(t, "user", payload.Input.Items[1].Role)
+	})
+
+	t.Run("keyword already in the user message", func(t *testing.T) {
+		result, err := transformer.TransformRequest(context.Background(), buildRequest("Extract the json fields."))
+		require.NoError(t, err)
+
+		var payload Request
+
+		require.NoError(t, json.Unmarshal(result.Body, &payload))
+		require.Len(t, payload.Input.Items, 1)
+		require.Equal(t, "user", payload.Input.Items[0].Role)
+	})
+}
+
 func TestOutboundTransformer_TransformRequest_UsesSharedSessionIDAsPromptCacheKeyFallback(t *testing.T) {
 	transformer, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
 	require.NoError(t, err)
@@ -1328,6 +1547,112 @@ func TestOutboundTransformer_TransformRequest_UsesSharedSessionIDAsPromptCacheKe
 	require.NoError(t, err)
 	require.NotNil(t, payload.PromptCacheKey)
 	require.Equal(t, "shared-session-123-"+conversationAnchor(req.Messages), *payload.PromptCacheKey)
+}
+
+func TestOutboundTransformer_TransformRequest_PreservesExplicitEmptyPromptCacheKey(t *testing.T) {
+	transformer, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
+	require.NoError(t, err)
+
+	empty := ""
+	req := &llm.Request{
+		Model:          "gpt-5.4",
+		PromptCacheKey: &empty,
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("Hello")}},
+		},
+	}
+
+	httpReq, err := transformer.TransformRequest(shared.WithSessionID(context.Background(), "shared-session-123"), req)
+	require.NoError(t, err)
+
+	var payload Request
+	require.NoError(t, json.Unmarshal(httpReq.Body, &payload))
+	require.NotNil(t, payload.PromptCacheKey)
+	require.Empty(t, *payload.PromptCacheKey)
+}
+
+func TestOutboundTransformer_TransformRequest_ClampsGeneratedPromptCacheKey(t *testing.T) {
+	transformer, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
+	require.NoError(t, err)
+
+	req := &llm.Request{
+		Model: "gpt-5.4",
+		Messages: []llm.Message{
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("Hello")}},
+		},
+	}
+	tests := []struct {
+		name      string
+		sessionID string
+		wantClamp bool
+	}{
+		{name: "fits at 64 characters", sessionID: strings.Repeat("s", 47)},
+		{name: "exceeds by one character", sessionID: strings.Repeat("s", 48), wantClamp: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := shared.WithSessionID(context.Background(), tt.sessionID)
+			transform := func() string {
+				httpReq, err := transformer.TransformRequest(ctx, req)
+				require.NoError(t, err)
+
+				var payload Request
+				require.NoError(t, json.Unmarshal(httpReq.Body, &payload))
+				require.NotNil(t, payload.PromptCacheKey)
+				return *payload.PromptCacheKey
+			}
+
+			got := transform()
+			if tt.wantClamp {
+				require.Len(t, got, 32)
+				require.Regexp(t, `^[0-9a-f]{32}$`, got)
+				require.Equal(t, got, transform())
+				return
+			}
+
+			require.Equal(t, 64, len(got))
+			require.Equal(t, tt.sessionID+"-"+conversationAnchor(req.Messages), got)
+		})
+	}
+}
+
+func TestOutboundTransformer_TransformRequest_ClampedKeyRetainsConversationAnchor(t *testing.T) {
+	transformer, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
+	require.NoError(t, err)
+
+	sessionID := strings.Repeat("long-session-", 8)
+	require.Greater(t, len(sessionID), 64)
+	ctx := shared.WithSessionID(context.Background(), sessionID)
+	newReq := func(firstUser string, extraTurns ...llm.Message) *llm.Request {
+		messages := []llm.Message{
+			{Role: "system", Content: llm.MessageContent{Content: lo.ToPtr("Shared instructions")}},
+			{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr(firstUser)}},
+		}
+		messages = append(messages, extraTurns...)
+
+		return &llm.Request{Model: "gpt-5.4", Messages: messages}
+	}
+	cacheKey := func(req *llm.Request) string {
+		httpReq, err := transformer.TransformRequest(ctx, req)
+		require.NoError(t, err)
+
+		var payload Request
+		require.NoError(t, json.Unmarshal(httpReq.Body, &payload))
+		require.NotNil(t, payload.PromptCacheKey)
+
+		return *payload.PromptCacheKey
+	}
+
+	turn1 := cacheKey(newReq("task A"))
+	require.Len(t, turn1, 32)
+	require.Regexp(t, `^[0-9a-f]{32}$`, turn1)
+	turn2 := cacheKey(newReq("task A",
+		llm.Message{Role: "assistant", Content: llm.MessageContent{Content: lo.ToPtr("working")}},
+		llm.Message{Role: "user", Content: llm.MessageContent{Content: lo.ToPtr("continue")}},
+	))
+	require.Equal(t, turn1, turn2)
+	require.NotEqual(t, turn1, cacheKey(newReq("task B")))
 }
 
 func TestOutboundTransformer_TransformRequest_PromptCacheKeyScopedPerConversation(t *testing.T) {
@@ -1373,6 +1698,10 @@ func TestOutboundTransformer_TransformRequest_PromptCacheKeyScopedPerConversatio
 	explicit := newReq("task A")
 	explicit.PromptCacheKey = lo.ToPtr("client-key")
 	require.Equal(t, "client-key", cacheKey(explicit))
+
+	longExplicit := newReq("task A")
+	longExplicit.PromptCacheKey = lo.ToPtr(strings.Repeat("client-key-", 8))
+	require.Equal(t, *longExplicit.PromptCacheKey, cacheKey(longExplicit))
 
 	// A large shared instruction prefix must not starve the first user
 	// message out of the fingerprint: sibling conversations still get

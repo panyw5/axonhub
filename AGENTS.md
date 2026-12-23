@@ -37,9 +37,9 @@ When user requests to build or deploy the project, follow these steps:
    ```
 4. Verify version: check the frontpage js hash
 
-1. Do NOT run lint or build commands unless explicitly requested by the user.
-2. Do NOT restart the development server — it's already started and managed.
-3. All summary files should be stored in `.agents/summary` directory if available.
+## 本地项目背景
+
+涉及本机部署或提交分支时，若存在 `.agents/local/project-context.md`，先读取该文件。该目录仅供本地参考，里面的路径和命令不应复制到提交、PR 或公开文档。
 
 ## 文件头
 
@@ -86,7 +86,7 @@ AxonHub is an all-in-one AI development platform that serves as a unified API ga
 
 ## Technology Stack
 
-- **Backend**: Go 1.27.4 with Gin, Ent ORM, gqlgen, FX
+- **Backend**: Go 1.27.5 with Gin, Ent ORM, gqlgen, FX
 - **Frontend**: React 19 + TypeScript, TanStack Router/Query, Zustand, Tailwind CSS
 
 ## Backend Structure

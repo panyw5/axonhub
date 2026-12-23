@@ -148,31 +148,7 @@ func TestModelFetcher_CodexAPIKeyWithOfficialBaseURL_usesCatalog(t *testing.T) {
 	require.Equal(t, []ModelIdentify{{ID: "official-url-api-key-model"}}, result.Models)
 }
 
-func TestModelFetcher_CodexThirdPartyCatalogRejectsHTTP(t *testing.T) {
-	for _, baseURL := range []string{
-		"http://relay.example/backend-api/codex",
-		"http://localhost.relay.example/backend-api/codex",
-		"http://evil.com@127.0.0.1.xip.io/backend-api/codex",
-		"ftp://127.0.0.1/backend-api/codex",
-	} {
-		t.Run(baseURL, func(t *testing.T) {
-			key := "synthetic-api-key"
-			result, err := NewModelFetcher(httpclient.NewHttpClientWithClient(&http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-				t.Fatal("non-HTTPS catalog URL must not send a request")
-				return nil, nil
-			})}), nil).FetchModels(t.Context(), FetchModelsInput{
-				ChannelType: channel.TypeCodex.String(), BaseURL: baseURL, APIKey: &key,
-			})
-
-			require.NoError(t, err)
-			require.Equal(t, "failed to prepare Codex models request: Codex catalog URL must use HTTPS (HTTP is allowed only for loopback hosts)", *result.Error)
-			require.Empty(t, result.Models)
-			require.False(t, result.Fallback)
-		})
-	}
-}
-
-func TestModelFetcher_CodexThirdPartyCatalogAllowsLoopbackHTTP(t *testing.T) {
+func TestModelFetcher_CodexThirdPartyCatalogAllowsHTTP(t *testing.T) {
 	for _, scheme := range []string{"http", "ws"} {
 		t.Run(scheme, func(t *testing.T) {
 			var requestURL, authorization string
@@ -186,7 +162,7 @@ func TestModelFetcher_CodexThirdPartyCatalogAllowsLoopbackHTTP(t *testing.T) {
 			key := "synthetic-api-key"
 			result, err := NewModelFetcher(httpclient.NewHttpClientWithClient(server.Client()), nil).FetchModels(t.Context(), FetchModelsInput{
 				ChannelType: channel.TypeCodex.String(),
-				BaseURL:     scheme + "://" + strings.TrimPrefix(server.URL, "http://") + "/backend-api/codex",
+				BaseURL:     scheme + strings.TrimPrefix(server.URL, "http") + "/backend-api/codex#",
 				APIKey:      &key,
 			})
 
@@ -196,6 +172,27 @@ func TestModelFetcher_CodexThirdPartyCatalogAllowsLoopbackHTTP(t *testing.T) {
 			require.Equal(t, "/backend-api/codex/models", requestURL)
 			require.Equal(t, "Bearer synthetic-api-key", authorization)
 			require.Equal(t, []ModelIdentify{{ID: "local-model"}}, result.Models)
+		})
+	}
+}
+
+func TestModelFetcher_CodexThirdPartyCatalogRejectsInvalidURL(t *testing.T) {
+	for _, baseURL := range []string{"ftp://relay.example/catalog", "http:///catalog", "://invalid"} {
+		t.Run(baseURL, func(t *testing.T) {
+			client := httpclient.NewHttpClientWithClient(&http.Client{Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				t.Fatal("invalid catalog URL must not send a request")
+				return nil, nil
+			})})
+			key := "synthetic-api-key"
+			result, err := NewModelFetcher(client, nil).FetchModels(t.Context(), FetchModelsInput{
+				ChannelType: channel.TypeCodex.String(), BaseURL: baseURL, APIKey: &key,
+			})
+
+			require.NoError(t, err)
+			require.NotNil(t, result.Error)
+			require.Equal(t, "failed to prepare Codex models request: Codex catalog URL must use HTTP or HTTPS", *result.Error)
+			require.Empty(t, result.Models)
+			require.False(t, result.Fallback)
 		})
 	}
 }
@@ -316,7 +313,7 @@ func TestModelFetcher_CodexStoredCredentialReplacement(t *testing.T) {
 				input.APIKey = nil
 			}
 			fetcher := NewModelFetcher(client, &ChannelService{AbstractService: &AbstractService{db: db}, httpClient: client})
-			result, err := fetcher.FetchModels(ctx, input)
+			result, err := fetcher.fetchModels(ctx, input, syncModelsPeriodically)
 			require.NoError(t, err)
 			switch mode {
 			case "mismatch":

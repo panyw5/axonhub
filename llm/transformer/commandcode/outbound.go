@@ -27,7 +27,7 @@ const (
 	generatePath         = "/alpha/generate"
 	commandCodeUserAgent = "cli"
 	// Version mirrors the official command-code CLI release we emulate.
-	Version                = "1.89.1"
+	Version                = "1.100.3"
 	defaultMaxOutputTokens = int64(64_000)
 	// maxContinuationAttempts mirrors the CLI's pause_turn resend loop (Zr = 5).
 	maxContinuationAttempts = 5
